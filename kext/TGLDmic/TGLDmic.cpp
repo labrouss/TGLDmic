@@ -221,7 +221,7 @@ bool TGLDmic::start(IOService *provider) {
         kTGLDmicVersionString, provider->getName(), version_major, version_minor, readDsp ? "on" : "off",
         bootRequested ? "ON" : "off", keepRunning ? " (keep running)" : "");
     if (bootRequested) LOG("DSP boot%s scheduled %u s after the controller is ready%s", captureRequested ? " + capture" : "",
-                           bootDelaySec, serviceMode ? " (service mode: DSP stays up, mic exposed to Core Audio)" : "");
+                           bootDelaySec, serviceMode ? " (service mode: retain loader DMA for on-demand boot)" : "");
 
     bar0 = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!bar0) { LOG("cannot map BAR0"); return false; }
@@ -323,6 +323,10 @@ void TGLDmic::publish() {
     setProperty("Ready", ready);
     setProperty("BadReads", badReads, 32);
     setProperty("BootState", bootState, 32);
+    setProperty("LoaderDMAAllocations", loaderAllocations, 32);
+    setProperty("LoaderDMAReuses", loaderReuses, 32);
+    setProperty("LoaderDMABytes", (unsigned long long)(clBuf.size + bdlBuf.size), 64);
+    setProperty("LoaderDMABlocked", loaderBlocked);
     if (bootResult[0]) setProperty("BootResult", bootResult);
     if (captureRequested) {
         setProperty("CaptureState", captureState, 32);
@@ -365,7 +369,7 @@ void TGLDmic::watchdog() {
 
 void TGLDmic::timerFired(OSObject *owner, IOTimerEventSource *sender) {
     auto self = OSDynamicCast(TGLDmic, owner);
-    if (!self) return;
+    if (!self || self->stopping) return;
     if (self->serviceMode && !self->pmJoined && self->pmSearchTicks < 1000) self->joinPowerParent();
     if (self->tryInit() && self->memoryDecoded() && self->inD0())
         self->snapshot(false);
@@ -387,10 +391,12 @@ void TGLDmic::timerFired(OSObject *owner, IOTimerEventSource *sender) {
 IOReturn TGLDmic::gatedShutdown(OSObject *o, void *, void *, void *, void *) {
     auto self = OSDynamicCast(TGLDmic, o);
     if (!self) return kIOReturnBadArgument;
+    self->stopping = true;
     if (self->streaming || self->setupDone) self->pipelineStop();
     self->startCount = 0;
     if (self->bootState == 1 && self->keepRunning) self->corePowerDown();
     self->gating(true);
+    if (!self->loaderBlocked) self->releaseLoaderBuffers();
     self->releaseCaptureBuffers();
     return kIOReturnSuccess;
 }

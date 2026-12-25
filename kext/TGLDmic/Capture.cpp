@@ -195,6 +195,7 @@ void TGLDmic::pipelineStop() {
 IOReturn TGLDmic::gatedStart(OSObject *o, void *, void *, void *, void *) {
     auto self = OSDynamicCast(TGLDmic, o);
     if (!self) return kIOReturnBadArgument;
+    if (self->stopping || self->loaderBlocked) return kIOReturnNotReady;
     if (self->startCount++ > 0 && self->streaming) return kIOReturnSuccess;
     // Hold power first: this wakes the HDA driver, which takes the controller out of reset.
     bool powered = self->holdPower();

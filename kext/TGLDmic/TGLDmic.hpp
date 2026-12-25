@@ -83,6 +83,11 @@ private:
     char bootResult[96] {};
     uint32_t savedCgctl {0}, savedPgctl {0}, savedEm2 {0};
     DmaBuffer clBuf, bdlBuf;
+    // Owned by this service, serialized by the timer/command-gate work loop.
+    uint32_t loaderAllocations {0}, loaderReuses {0};
+    bool loaderBlocked {false}, stopping {false};
+    bool ensureLoaderBuffers(size_t fwBytes);
+    void releaseLoaderBuffers();
 
     void w32(uint32_t off, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(hda + off) = v; }
     void w16(uint32_t off, uint16_t v) { *reinterpret_cast<volatile uint16_t *>(hda + off) = v; }
@@ -100,7 +105,7 @@ private:
     bool regSnapTaken {false};
     void snapshotRegs();
     bool prepareLoaderStream(uint32_t globalIndex, uint32_t tag, size_t fwBytes);
-    void releaseLoaderStream(uint32_t globalIndex);
+    bool releaseLoaderStream(uint32_t globalIndex);
     void gating(bool enable);
     uint32_t targetCoreMask() const;
     bool corePowerUp();

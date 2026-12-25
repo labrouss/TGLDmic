@@ -26,14 +26,22 @@ struct DmaBuffer {
     }
 
     bool alloc(IOPCIDevice *pci, size_t bytes) {
+        if (mem || cmd || !bytes) return false;
         size = round_page(bytes);
         IOMapper *mapper = IOMapper::copyMapperForDevice(pci);
         int mode = modeArg();
         physical = (mode == kForcePhysical);
         IOOptionBits opts = kIODirectionInOut | kIOMemoryPhysicallyContiguous | (physical ? kIOMemoryMapperNone : 0);
         mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opts, size, 0x00000000FFFFF000ULL);
-        if (!mem || mem->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(mapper); release(); return false; }
+        if (!mem || mem->prepare() != kIOReturnSuccess) {
+            // A failed prepare has no matching complete.
+            OSSafeReleaseNULL(mapper);
+            OSSafeReleaseNULL(mem);
+            size = 0;
+            return false;
+        }
         virt = static_cast<uint8_t *>(mem->getBytesNoCopy());
+        if (!virt) { OSSafeReleaseNULL(mapper); release(); return false; }
         bzero(virt, size);
         if (physical) {
             IOByteCount len = 0;
@@ -63,7 +71,10 @@ struct DmaBuffer {
     void invalidate() { if (mem) mem->performOperation(kIOMemoryIncoherentIOFlush, 0, size); }
 
     void release() {
-        if (cmd) { cmd->clearMemoryDescriptor(true); OSSafeReleaseNULL(cmd); }
+        if (cmd) {
+            if (cmd->getMemoryDescriptor()) cmd->clearMemoryDescriptor(true);
+            OSSafeReleaseNULL(cmd);
+        }
         if (mem) { mem->complete(); OSSafeReleaseNULL(mem); }
         virt = nullptr; iova = 0; size = 0; physical = false;
     }
