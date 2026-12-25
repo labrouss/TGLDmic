@@ -140,6 +140,33 @@ bool TGLDmic::streamStopReset(uint32_t sd) {
     return pollHda(sd, HDA::SD_CTL_SRST, 0, 300);
 }
 
+// The service boots SOF for its self-test, powers it down, then boots it again
+// on demand. Keep the prepared pair just like the capture ring. Reacquiring
+// contiguous low memory here can fail even though the first boot succeeded.
+bool TGLDmic::ensureLoaderBuffers(size_t fwBytes) {
+    if (clBuf.mem && bdlBuf.mem && clBuf.size >= fwBytes && bdlBuf.size >= 4096) {
+        ++loaderReuses;
+        return true;
+    }
+    releaseLoaderBuffers();
+    if (!clBuf.alloc(pci, fwBytes)) {
+        fail("firmware DMA allocation/map", (uint32_t)fwBytes);
+        return false;
+    }
+    if (!bdlBuf.alloc(pci, 4096)) {
+        releaseLoaderBuffers();
+        fail("loader BDL allocation/map", 4096);
+        return false;
+    }
+    ++loaderAllocations;
+    return true;
+}
+
+void TGLDmic::releaseLoaderBuffers() {
+    clBuf.release();
+    bdlBuf.release();
+}
+
 bool TGLDmic::prepareLoaderStream(uint32_t idx, uint32_t tag, size_t fwBytes) {
     uint32_t sd = sdOffset(idx);
     // decouple this stream so its DMA goes to the DSP, not the HDA link
@@ -180,16 +207,20 @@ bool TGLDmic::prepareLoaderStream(uint32_t idx, uint32_t tag, size_t fwBytes) {
     return true;
 }
 
-void TGLDmic::releaseLoaderStream(uint32_t idx) {
+bool TGLDmic::releaseLoaderStream(uint32_t idx) {
     uint32_t sd = sdOffset(idx);
     if (spbOffset) {
         w32(spbOffset + SPB_SPIB_BASE + SPB_SPIB_STRIDE * idx, 0);
         w32(spbOffset + SPB_SPBFCCTL, r32(spbOffset + SPB_SPBFCCTL) & ~(1u << idx));
     }
-    streamStopReset(sd);
+    if (!streamStopReset(sd)) {
+        fail("loader stop/reset", r32(sd));
+        return false;
+    }
     w32(sd + HDA::SD_BDPL, 0); w32(sd + HDA::SD_BDPU, 0);
     w32(sd, r32(sd) & ~SD_TAG_MASK);
     w32(ppOffset + HDA::PP_PPCTL, r32(ppOffset + HDA::PP_PPCTL) & ~(1u << idx));
+    return true;
 }
 
 uint32_t TGLDmic::targetCoreMask() const {
@@ -249,6 +280,7 @@ void TGLDmic::corePowerDown() {
 }
 
 bool TGLDmic::bootDsp() {
+    if (stopping || loaderBlocked) return false;
     bootState = 0;
     LOG("boot: === phase 2 DSP boot attempt (%s) ===", platformName());
     if (!ready || !memoryDecoded() || !inD0()) { fail("controller not ready", 0); return false; }
@@ -293,12 +325,13 @@ bool TGLDmic::bootDsp() {
     LOG("boot: %s, %u bytes total, payload %zu bytes after %zu-byte ext manifest", fwName, fwTotalSize, fwBytes, skip);
 
     // Spare output stream: highest output descriptor (AppleHDA starts from output 0)
+    if (!numOut) { fail("no output stream", 0); return false; }
     uint32_t outIdx = numOut - 1, idx = numIn + outIdx, tag = outIdx + 1;
-    if ((r32(sdOffset(idx)) & HDA::SD_CTL_RUN) && !(r32(ppOffset + HDA::PP_PPCTL) & (1u << idx))) {
-        fail("spare output stream in use by the HDA driver", idx); return false;
+    if (r32(sdOffset(idx)) & HDA::SD_CTL_RUN) {
+        fail("loader output stream busy", idx); return false;
     }
 
-    if (!clBuf.alloc(pci, fwBytes) || !bdlBuf.alloc(pci, 4096)) { fail("DMA alloc (<4GB contiguous)", 0); return false; }
+    if (!ensureLoaderBuffers(fwBytes)) return false;
     memcpy(clBuf.virt, fwData + skip, fwBytes);
     {
         IOMapper *m = IOMapper::copyMapperForDevice(pci);
@@ -388,8 +421,14 @@ bool TGLDmic::bootDsp() {
         ok = true;
     } while (false);
 
-    releaseLoaderStream(idx);
-    clBuf.release(); bdlBuf.release();
+    // Release the descriptor every time, independent of the backing storage.
+    // Never refill or unmap buffers if the controller didn't acknowledge stop.
+    if (!releaseLoaderStream(idx)) {
+        loaderBlocked = true;
+        ok = false;
+    } else if (!serviceMode) {
+        releaseLoaderBuffers();
+    }
     if (ok) {
         snprintf(bootResult, sizeof(bootResult), "OK FW_READY");
         bootState = 1;
